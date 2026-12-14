@@ -80,8 +80,8 @@ pipeline {
 
                     echo "Deploying image: ${IMAGE_URI}"
 
-                    # Verify Kubernetes API connectivity
-                    kubectl cluster-info
+                    # Verify Kubernetes API connectivity within authorized namespace
+                    kubectl get pods -n payments
                     
                     # Obtain fresh ECR credentials
                     ECR_PASSWORD=$(aws ecr get-login-password \
