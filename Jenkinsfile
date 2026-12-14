@@ -108,14 +108,38 @@ pipeline {
                         --namespace payments \
                         --timeout=180s
                     # Verify application health
-                    kubectl run payment-service-smoke \
-                        --namespace payments \
-                        --image=curlimages/curl:latest \
-                        --restart=Never \
-                        --rm -i \
-                        --command -- \
-                        curl --fail --silent --show-error \
-                        http://payment-service/health
+                    # Remove any previous smoke-test Pod
+kubectl delete pod payment-service-smoke \
+    --namespace payments \
+    --ignore-not-found=true
+
+# Run smoke test without attaching to the Pod
+kubectl run payment-service-smoke \
+    --namespace payments \
+    --image=curlimages/curl:latest \
+    --restart=Never \
+    --command -- \
+    curl --fail --silent --show-error \
+    http://payment-service/health
+
+# Wait for the curl process to complete successfully
+if ! kubectl wait \
+    --for=jsonpath='{.status.phase}'=Succeeded \
+    pod/payment-service-smoke \
+    --namespace payments \
+    --timeout=120s; then
+
+    echo "Smoke test failed. Pod status:"
+    kubectl get pod payment-service-smoke \
+        --namespace payments -o wide
+    exit 1
+fi
+
+echo "Application health check passed"
+
+kubectl delete pod payment-service-smoke \
+    --namespace payments \
+    --wait=true
                     echo "Kubernetes deployment successful"
                 '''
             }
