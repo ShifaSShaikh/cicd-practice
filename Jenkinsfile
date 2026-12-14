@@ -74,7 +74,7 @@ pipeline {
                     set -e
                     set +x
 
-                    export KUBECONFIG=$HOME/.kube/kind-config
+                    export KUBECONFIG=/var/lib/jenkins/.kube/config
 
                     IMAGE_URI="${ECR_REGISTRY}/${ECR_REPO}:${BUILD_NUMBER}"
 
@@ -83,9 +83,6 @@ pipeline {
                     # Verify Kubernetes API connectivity
                     kubectl cluster-info
                     
-                    # Ensure namespace exists
-                     kubectl create namespace payments \
-                         --dry-run=client -o yaml | kubectl apply -f -
                     # Obtain fresh ECR credentials
                     ECR_PASSWORD=$(aws ecr get-login-password \
                         --region "$AWS_REGION")
@@ -103,7 +100,6 @@ pipeline {
                     helm upgrade --install payment-service \
                        helm/payment-service \
                        --namespace payments \
-                       --create-namespace \
                        --set image.repository="${ECR_REGISTRY}/${ECR_REPO}" \
                        --set image.tag="${BUILD_NUMBER}"
 
