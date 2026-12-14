@@ -10,8 +10,6 @@ pipeline {
         AWS_REGION   = 'us-east-1'
         ECR_REGISTRY = '131904956949.dkr.ecr.us-east-1.amazonaws.com'
         ECR_REPO     = 'cicd-demo'
-        APP_HOST     = '172.31.88.169'
-        APP_USER     = 'ubuntu'
         IMAGE_NAME   = 'cicd-demo'
     }
 
@@ -34,7 +32,22 @@ pipeline {
                 '''
             }
         }
+        stage('Validate Helm Chart') {
+            steps {
+                sh '''
+                    set -e
 
+                    helm lint helm/payment-service
+
+                    helm template payment-service \
+                      helm/payment-service \
+                      --namespace payments \
+                      > rendered-manifests.yaml
+
+                    kubeconform -strict rendered-manifests.yaml
+                '''
+            }
+        }
         stage('Build Docker Image') {
             steps {
                 sh '''
@@ -54,81 +67,65 @@ pipeline {
                 '''
             }
         }
-
-        stage('Deploy to Application EC2') {
+        
+        stage('Deploy to Kind Kubernetes') {
             steps {
-                sshagent(credentials: ['app-ec2-ssh']) {
-                    sh '''
-                        set -eu
+                sh '''
+                    set -e
+                    set +x
 
-                        # Lab-only trust-on-first-use. Production should pre-load a verified host key.
-                        ssh -o StrictHostKeyChecking=accept-new \
-                            "${APP_USER}@${APP_HOST}" \
-                            "bash -s -- '${ECR_REGISTRY}/${ECR_REPO}:${BUILD_NUMBER}' '${AWS_REGION}' '${ECR_REGISTRY}'" <<'REMOTE_SCRIPT'
-set -euo pipefail
+                    export KUBECONFIG=$HOME/.kube/kind-config
 
-NEW_IMAGE="$1"
-AWS_REGION="$2"
-ECR_REGISTRY="$3"
-CONTAINER_NAME="cicd-demo"
-HEALTH_URL="http://localhost:8080/health"
+                    IMAGE_URI="${ECR_REGISTRY}/${ECR_REPO}:${BUILD_NUMBER}"
 
-# Authenticate and download the image using the Application EC2 instance role.
-aws ecr get-login-password --region "$AWS_REGION" \
-  | sudo docker login --username AWS --password-stdin "$ECR_REGISTRY"
-sudo docker pull "$NEW_IMAGE"
+                    echo "Deploying image: ${IMAGE_URI}"
 
-# Remember the currently deployed image so we can roll back if health check fails.
-OLD_IMAGE=""
-if sudo docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
-    OLD_IMAGE="$(sudo docker inspect --format='{{.Config.Image}}' "$CONTAINER_NAME")"
-    sudo docker rm -f "$CONTAINER_NAME"
-fi
+                    # Verify Kubernetes API connectivity
+                    kubectl cluster-info
+                    
+                    # Ensure namespace exists
+                     kubectl create namespace payments \
+                         --dry-run=client -o yaml | kubectl apply -f -
+                    # Obtain fresh ECR credentials
+                    ECR_PASSWORD=$(aws ecr get-login-password \
+                        --region "$AWS_REGION")
 
-# Start the new version.
-sudo docker run -d \
-  --name "$CONTAINER_NAME" \
-  -p 8080:8080 \
-  --restart unless-stopped \
-  "$NEW_IMAGE"
+                    # Create or refresh Kubernetes image pull secret
+                    kubectl create secret docker-registry ecr-registry-secret \
+                        --namespace payments \
+                        --docker-server="$ECR_REGISTRY" \
+                        --docker-username=AWS \
+                        --docker-password="$ECR_PASSWORD" \
+                        --dry-run=client -o yaml | kubectl apply -f -
+           
+                    unset ECR_PASSWORD
+                    # Deploy application using Helm
+                    helm upgrade --install payment-service \
+                       helm/payment-service \
+                       --namespace payments \
+                       --create-namespace \
+                       --set image.repository="${ECR_REGISTRY}/${ECR_REPO}" \
+                       --set image.tag="${BUILD_NUMBER}"
 
-# Verify the application is healthy.
-HEALTHY=0
-for attempt in $(seq 1 12); do
-    if curl --fail --silent "$HEALTH_URL"; then
-        HEALTHY=1
-        break
-    fi
-    sleep 5
-done
-
-if [ "$HEALTHY" -eq 1 ]; then
-    echo "Deployment successful: $NEW_IMAGE"
-    exit 0
-fi
-
-echo "Health check failed for $NEW_IMAGE; starting rollback."
-sudo docker rm -f "$CONTAINER_NAME" || true
-
-if [ -n "$OLD_IMAGE" ]; then
-    sudo docker run -d \
-      --name "$CONTAINER_NAME" \
-      -p 8080:8080 \
-      --restart unless-stopped \
-      "$OLD_IMAGE"
-    echo "Rollback started: $OLD_IMAGE"
-else
-    echo "No previous container was available to restore."
-fi
-
-exit 1
-REMOTE_SCRIPT
-                    '''
-                }
+                    # Wait for successful rollout
+                    kubectl rollout status deployment/payment-service \
+                        --namespace payments \
+                        --timeout=180s
+                    # Verify application health
+                    kubectl run payment-service-smoke \
+                        --namespace payments \
+                        --image=curlimages/curl:latest \
+                        --restart=Never \
+                        --rm -i \
+                        --command -- \
+                        curl --fail --silent --show-error \
+                        http://payment-service/health
+                    echo "Kubernetes deployment successful"
+                '''
             }
         }
-    }
 
+    }
     post {
         always {
             echo 'CI/CD pipeline finished. Review the stage results above.'
